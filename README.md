@@ -1,140 +1,71 @@
-# GeoCEP — Padronização e enriquecimento de endereços
+# GeoCEP | Padronização e enriquecimento de endereços
 
-## Objetivo
+GeoCEP é um projeto de engenharia de dados em **Databricks, Python, SQL e Delta Lake**. Recebe um CEP e um número de imóvel, combina dados do [ViaCEP](https://viacep.com.br/) e da [BrasilAPI CEP v2](https://brasilapi.com.br/docs#tag/CEP-V2) e disponibiliza o endereço padronizado para consulta.
 
-O principal objetivo é padronizar endereços em datalakes. A função ajuda a garantir a qualidade do dado independente de seu sistema origem, facilitando assim analises futuras de geolocalização e principalmente resolvendo problemas de qualidade de dados.
+## Arquitetura medalhão
 
-Projeto de Engenharia de Dados, implementado no **Databricks Free** com **Python, SQL, Spark e Delta Lake**. 
+As quatro camadas ficam em **schemas separados** no catálogo `geocep`.
 
-O GeoCEP recebe CEP e número de um sistema de origem, consulta **ViaCEP** e **BrasilAPI CEP v2**, consolida os endereços em uma função SQL e disponibiliza informações padronizadas para consumo analítico. Há uma demonstração de carga de uma dimensão a partir de JSON aninhado.
+| Camada | Tabela Delta | O que guarda |
+| --- | --- | --- |
+| Raw | `geocep.raw.raw_api_tentativas` | Uma linha por tentativa HTTP, com provedor, horário, status e corpo recebido quando disponível. |
+| Bronze | `geocep.bronze.bronze_cep_api` | Último retorno válido por CEP, provedor e ambiente. Uma falha não sobrescreve o retorno válido anterior. |
+| Silver | `geocep.silver.silver_cep_consolidado` | Uma referência por CEP, com campos normalizados, coordenadas quando válidas e indicador de divergência entre fontes. |
+| Gold | `geocep.gold.gold_dim_endereco` | Endereços enriquecidos. A consulta avulsa usa uma chave determinística por CEP e número, separada dos registros que têm ID de origem. |
 
-## Funcionamento
+Na Silver, o ViaCEP tem prioridade nos campos de endereço. A BrasilAPI preenche campos vazios e fornece as coordenadas quando válidas. O CEP é armazenado como texto para preservar zeros à esquerda. O número é informado na entrada; as APIs não verificam se o imóvel existe.
 
-1. **Extração Python:** os notebooks consultam as duas APIs, com timeout, tentativas adicionais em caso de falha, pequena pausa entre requisições e armazenamento do JSON original.
-2. **Cache Delta:** cada API possui uma tabela de referência. CEPs com consulta bem-sucedida nos últimos **6 meses** são reutilizados; caso contrário, ocorre nova consulta e atualização por `MERGE`.
-3. **Padronização SQL:** `geocep.default.Fcn_Logradouro(cep, numero)` lê os dados de referência, combina os campos, identifica divergências e devolve endereço completo, campos separados e indicadores básicos de qualidade.
-4. **Demonstração de origem:** um JSON fictício de um ERP contém dois endereços. `FROM_JSON` e `EXPLODE` desaninham o array; o fluxo consulta os CEPs necessários e insere o resultado na `dim_endereco`.
-5. **Data Quality:** notebook separado calcula métricas de nulos, duplicidade, formatos e datas, grava tabela de auditoria e exporta JSON.
-6. **Persistência:** o notebook `Fcn_Logradouro` grava histórico de resultados em **Parquet com Snappy**, particionado por ano/mês.
+### Fluxo da consulta
 
-## Estrutura do repositório
+1. `Notebooks/Fcn_Logradouro` busca **CEP + número** na Gold. Se encontra uma linha com referência válida, retorna dali (`GOLD_HIT`), sem acionar a coleta.
+2. Em caso de `GOLD_MISS`, chama `Api_Geocep`. Os dois extratores verificam o cache da Bronze por provedor. Para uma referência dos últimos seis meses, reutilizam o cache; senão, consultam a API e registram cada tentativa na Raw.
+3. `Api_Geocep` atualiza Bronze e Silver. O notebook de consulta enriquece o endereço com a Silver, grava na Gold via `MERGE` e lê o resultado da Gold. Para consulta avulsa, usa `sistema_origem = 'CONSULTA_AVULSA'`.
+4. Se não houver referência utilizável na Silver, retorna `SEM_REFERENCIA_CEP` sem gravar na Gold. Esse retorno também pode ocorrer por indisponibilidade das APIs; consulte a Raw antes de concluir que o CEP não existe.
+
+As chamadas têm timeout e até três tentativas em falhas de rede, HTTP 429 ou HTTP 5xx, com intervalo entre chamadas e espera progressiva nas novas tentativas. O cache de seis meses vale para a **Bronze**; um acerto na **Gold** não tem expiração automática nesta versão.
+
+## Estrutura
 
 ```text
 Config/
-  api_viaCep.dbquery.ipynb         # Criação da tabela Delta ViaCEP
-  api_brasilapi.dbquery.ipynb      # Criação da tabela Delta BrasilAPI
-  Fcn_Logradouro.dbquery.ipynb     # Criação da função tabular SQL
-  dim_endereco.dbquery.ipynb       # Criação da dimensão Delta
-DQ/
-  DE_CEP.ipyynb                   # Queries para acompanhar a qualidade dos dados e das chamadas da API
+  Raw.dbquery.ipynb             # Schema e tabela da Raw
+  Bronze.dbquery.ipynb          # Schema e tabela da Bronze
+  Silver.dbquery.ipynb          # Schema e tabela da Silver
+  Gold.dbquery.ipynb            # Schema e tabela da Gold
 src/
-  01_api_viaCep.ipynb             # Extração / cache ViaCEP
-  02_api_brasilapi.ipynb          # Extração / cache BrasilAPI
+  01_api_viaCep.ipynb           # Consulta ViaCEP e registra tentativas
+  02_api_brasilapi.ipynb        # Consulta BrasilAPI e registra tentativas
+Api_Geocep.ipynb               # Chama os extratores e atualiza Bronze e Silver
 Notebooks/
-  Exemplo Uso.ipynb               # Notebooks de exemplo de uso com simulação de endereço e insert na dim_endereco
-  Fcn_Logradouro.ipynb            # Consulta e histórico Parquet
-  Exemplo Uso.ipynb               # Demonstração JSON, EXPLODE e dimensão
+  Exemplo Uso.ipynb             # Uma chamada ao fluxo e quatro consultas de inspeção
+  Fcn_Logradouro.ipynb          # Consulta Gold, carga em caso de miss e exportação opcional
+  Export_Output_Example.ipynb   # Exemplo legado de cópia de Parquet
 DQ/
-  DQ_CEP.ipynb                    # Auditoria e exportação JSON
-README.md
-requirements.txt
+  DQ_CEP.ipynb                 # Auditoria das quatro camadas e exportação JSON
+Requirements.txt               # Arquivo de dependências mantido no repositório
 ```
 
-`Api_Geocep.ipynb` é um notebook inicial de teste de integração Databricks/GitHub.
+Os DDLs legados de `Config/` que apontam para `geocep.default` não são necessários para executar o fluxo medalhão.
 
-## Pré-requisitos
+## Preparação
 
-- Workspace **Databricks Free**, com notebooks Python e SQL, Spark e acesso ao Unity Catalog.
-- Repositório Git conectado a uma pasta Git do workspace.
-- Acesso HTTP a `viacep.com.br` e `brasilapi.com.br` a partir do notebook.
-
-As duas APIs utilizadas **não exigem chave** nos endpoints deste projeto. Não há credenciais a colocar no código. Caso sejam acrescentadas fontes autenticadas, utilizar variáveis de ambiente ou mecanismo de segredos, nunca versionar tokens.
-
-## Preparação (uma vez)
-
-1. Crie o catálogo, schema e volume caso não tenha ainda, sugestão: catalogo `geocep`, schema `default` e volume gerenciado `geocep`.
-2. Abra a pasta Git do projeto no Databricks.
-3. Execute os notebooks SQL de `Config/` para criar, nesta ordem, as tabelas de referência `ref_viacep` e `ref_brasilapi`, a função `Fcn_Logradouro` e a tabela `dim_endereco`.
+1. Abra o repositório como uma pasta Git no Databricks. Use compute com Python/Spark e acesso ao Unity Catalog.
+2. Garanta que o catálogo `geocep` exista e que você possa criar schemas e tabelas nele. Execute os DDLs de **Raw, Bronze, Silver e Gold** em `Config/`. Na Gold, execute só o `CREATE SCHEMA` e o `CREATE TABLE`; a consulta de contagem no fim do notebook é um diagnóstico da migração e depende das tabelas antigas na `default`.
+3. Para consultas sem cache, o compute precisa de acesso HTTPS aos dois provedores. As APIs não exigem chave. Os extratores atuais usam `urllib`, da biblioteca padrão do Python; `spark`, PySpark e `dbutils` vêm do runtime do Databricks.
+4. Se for exportar Parquet ou JSON, tenha o Volume gerenciado `geocep.default.geocep` com permissão de escrita. O Volume guarda arquivos; as tabelas Delta ficam nos quatro schemas acima.
 
 ## Como executar
 
-### Consulta de um CEP e histórico de Parquet
+Abra **`Notebooks/Exemplo Uso.ipynb`**, preencha o widget `cep` (com ou sem hífen) e execute **Run all**. A primeira célula faz uma chamada a `Fcn_Logradouro` com o número `123` e mostra o JSON de retorno. As quatro células seguintes consultam **Raw, Bronze, Silver e Gold** pelo mesmo CEP do widget.
 
-Abra `Notebooks/Fcn_Logradouro.ipynb`, informe os widgets `cep` e `numero` e execute **Run All**. O notebook:
+Para validar em um ambiente vazio:
 
-- executa `src/01_api_viaCep` e `src/02_api_brasilapi` por `dbutils.notebook.run`;
-- consulta a função tabular `Fcn_Logradouro`;
-- acrescenta o resultado ao histórico em `/Volumes/geocep/default/geocep/output/historico/`.
+1. Faça a primeira consulta. Se ao menos um provedor devolver referência utilizável, haverá uma referência na Silver e um endereço na Gold para a combinação consultada. A Raw mostra as tentativas feitas e a Bronze mostra os sucessos por fonte.
+2. Rode novamente com **o mesmo CEP e número**. O resultado deve vir da Gold, sem novas tentativas na Raw e sem duplicar a linha da Gold.
+3. Para consultar outro número, execute **`Notebooks/Fcn_Logradouro.ipynb`** diretamente com os widgets `cep` e `numero`. Um número diferente é outro endereço na Gold, mesmo quando usa a mesma referência na Silver.
 
-Exemplo de chamada direta da função, **após** executar os extratores para carregar o CEP no cache:
+## Qualidade e exportações
 
-```sql
-SELECT * FROM geocep.default.Fcn_Logradouro('08717-310', '123');
-```
-
-**Atenção:** a função SQL isolada consulta o cache Delta; **não** invoca as APIs. Para CEP novo, execute o notebook principal, que coordena a extração antes da função.
-
-### Demonstração de carga em dimensão
-
-Execute **Run All** em `Notebooks/Exemplo Uso.ipynb`. O notebook monta uma entrada fictícia (`ERP_LEGADO`), desaninha um array de endereços por `FROM_JSON` + `EXPLODE`, consulta os CEPs distintos, aplica a função SQL e grava a tabela `geocep.default.dim_endereco`.
-
-Para visualizar o antes/depois:
-
-```sql
-SELECT id_cliente, tipo_endereco, endereco_original,
-       endereco_completo, fonte, status_dq
-FROM geocep.default.dim_endereco;
-```
-
-**Nota:** a demonstração usa `INSERT` simples; repetir a execução insere novamente os exemplos. Os números e endereços de origem são fictícios; o endereço padronizado depende da resposta efetiva das APIs.
-
-### Executar a auditoria
-
-Execute `DQ/DQ_CEP.ipynb` em sequência. Ele gera `geocep.default.dq_cep` e exporta o relatório:
-
-```text
-/Volumes/geocep/default/geocep/quality/relatorio_dq.json
-```
-
-Consulta de verificação:
-
-```sql
-SELECT * FROM geocep.default.dq_cep;
-```
-
-## APIs e política de consultas
-
-| Fonte | Endpoint por CEP | Uso |
-|---|---|---|
-| ViaCEP | `https://viacep.com.br/ws/{cep}/json/` | Campos de endereço preferenciais |
-| BrasilAPI CEP v2 | `https://brasilapi.com.br/api/cep/v2/{cep}` | Fallback de campos, comparação e eventual geolocalização |
-
-Os extratores normalizam o CEP para oito dígitos, consultam o cache, fazem requisições com `timeout=10`, até três tentativas, espera de 1 segundo antes de chamadas HTTP e backoff em falhas transitórias. Trata-se de **rate limiting sequencial simples**, não de controle global distribuído.
-
-Não tente enumerar todas as combinações de CEP. Para cargas maiores, use os CEPs distintos efetivamente presentes nas bases de negócio e respeite os limites de uso das APIs.
-
-## Data Quality
-
-- Formato do CEP (oito dígitos) e intervalos de datas.
-- Contagens e unicidade de CEPs por fonte.
-- Indicadores de valores nulos e respostas HTTP.
-- Schema básico (tipos de campos), divergência entre as duas fontes e percentual de completude no endereço consolidado.
-- Relatório exportado como JSON para auditoria.
-
-O número do imóvel é informado pelo sistema de origem: **o GeoCEP não verifica a existência física do número**. Concordância das fontes não equivale à confirmação do imóvel.
-
-## Persistência e entregáveis
-
-- **Cache:** `geocep.default.ref_viacep` e `geocep.default.ref_brasilapi`, em Delta.
-- **Dimensão:** `geocep.default.dim_endereco`, em Delta.
-- **Histórico Parquet:** `/Volumes/geocep/default/geocep/output/historico/`, com compressão Snappy e partição `ano`/`mes`.
-- **Auditoria:** `geocep.default.dq_cep` e arquivo `quality/relatorio_dq.json` no Volume.
-
-## Dependências
-
-O ambiente de execução é o Databricks Free. A biblioteca Python externa usada diretamente é `requests`; PySpark, `spark` e `dbutils` são disponibilizados pelo runtime Databricks. 
-
-## Limitações e melhorias futuras
-- Cache atualizado mensal para poucas chamadas a API se necessário.
-
-- Para grande volume: materializar e atualizar semanalmente os CEPs conhecidos, consultar APIs apenas para CEPs ausentes ou vencidos, monitorar limites das APIs e evoluir as validações de qualidade.
+- **Data Quality:** execute `DQ/DQ_CEP.ipynb` para atualizar `geocep.gold.dq_cep_medalhao` e exportar `/Volumes/geocep/default/geocep/quality/relatorio_dq.json`. A auditoria verifica volume, alertas e chaves inconsistentes por camada. Na Raw, várias tentativas para o mesmo CEP são esperadas; o identificador da tentativa é que deve ser único.
+- **Parquet:** na execução direta de `Notebooks/Fcn_Logradouro`, com `retornar_json=false`, a célula de exportação grava o resultado da Gold em `/Volumes/geocep/default/geocep/output/historico_gold`, em modo append, com Snappy e partições por ano e mês. A execução do `Exemplo Uso` pede JSON e encerra antes dessa exportação. O Parquet não alimenta as tabelas Delta.
+- A amostra já versionada em `output/` e o notebook `Export_Output_Example` são do fluxo anterior. A saída atual da Gold fica no Volume indicado acima.
